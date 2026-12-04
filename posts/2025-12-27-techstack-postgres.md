@@ -62,10 +62,17 @@ PostgreSQL 采用进程架构（Process-based Architecture）。
 - 执行查询、事务等操作
 
 **3. Background Process（后台进程）**
-- **WAL Writer**：写入 WAL 日志
-- **Checkpointer**：执行检查点
-- **Autovacuum**：自动清理
-- **Stats Collector**：统计信息收集
+- **Background Writer**：把共享缓冲区里的脏页逐步刷到磁盘
+- **Checkpointer**：执行检查点，保证检查点之前的脏页全部落盘
+- **WAL Writer**：把 WAL 缓冲区写入 WAL 文件
+- **Autovacuum Launcher / Worker**：调度并执行自动 VACUUM、ANALYZE
+- **WAL Sender / WAL Receiver**：流复制时分别运行在主库和备库上
+- **Archiver**：开启归档时，把写满的 WAL 段拷贝到归档位置
+- **Logical Replication Launcher**：管理逻辑复制的订阅进程
+
+> 注意：老资料里常见的 **Stats Collector** 在 PG 15 中已移除，统计信息改为存放在共享内存中。
+
+**内存结构：** 所有进程共享 `shared_buffers`（数据页缓存）、WAL buffers 等共享内存；`work_mem`、`maintenance_work_mem` 是各个后端进程私有的。
 
 **架构图：**
 ```
@@ -91,23 +98,25 @@ Backend Process（处理请求）
 - `DECIMAL` 或 `NUMERIC`：精确小数
 - `REAL`：单精度浮点数
 - `DOUBLE PRECISION`：双精度浮点数
-- `SERIAL`：自增整数（INT + 序列）
+- `SERIAL`：自增整数（INT + 序列）；PG 10+ 更推荐标准写法 `GENERATED ... AS IDENTITY`
 
 **2. 字符串类型**
 - `CHAR(n)`：固定长度字符串
 - `VARCHAR(n)`：可变长度字符串
-- `TEXT`：无限长度文本
+- `TEXT`：不限长度文本（单个值最大 1GB）；PG 中 `TEXT` 和 `VARCHAR` 性能相同，`CHAR(n)` 会补空格，一般不推荐使用
 - `BYTEA`：二进制数据
 
 **3. 日期时间类型**
 - `DATE`：日期
 - `TIME`：时间
 - `TIMESTAMP`：时间戳
-- `TIMESTAMPTZ`：带时区的时间戳
+- `TIMESTAMPTZ`：带时区的时间戳（内部统一存成 UTC，读取时按会话时区转换，并不保存时区本身；业务上推荐使用）
 - `INTERVAL`：时间间隔
 
 **4. 布尔类型**
 - `BOOLEAN` 或 `BOOL`：true/false
+
+**其他常用：** `UUID`（原生类型，PG 13+ 内置 `gen_random_uuid()`）、`ENUM`、`MONEY` 等
 
 **5. 数组类型**
 - `INTEGER[]`：整数数组
@@ -327,6 +336,10 @@ SELECT * FROM org_tree;
 - **可重用**：同一 CTE 可多次引用
 - **递归**：支持递归查询
 
+**高频追问：CTE 会影响性能吗？**
+- PG 12 之前，CTE 总是被**物化**（先单独算完再使用），是一道"优化屏障"，外层的过滤条件推不进去，常常导致性能问题。
+- PG 12 起，非递归、无副作用、且只被引用一次的 CTE 默认会被**内联**进外层查询；也可以用 `WITH x AS MATERIALIZED (...)` / `NOT MATERIALIZED` 显式控制。
+
 ### 7. PostgreSQL 的数组操作有哪些？
 
 **答案：**
@@ -354,9 +367,14 @@ SELECT tags[1] FROM products;
 -- 数组长度
 SELECT array_length(tags, 1) FROM products;
 
--- 包含检查
+-- 包含检查：任一元素等于该值
 SELECT * FROM products WHERE 'electronics' = ANY(tags);
-SELECT * FROM products WHERE 'electronics' = ALL(tags);
+
+-- 数组包含 / 重叠（可以走 GIN 索引，= ANY 不行）
+SELECT * FROM products WHERE tags @> ARRAY['electronics', 'portable'];  -- 同时包含这两个
+SELECT * FROM products WHERE tags && ARRAY['electronics', 'books'];     -- 至少包含一个
+
+-- 注意：= ALL(tags) 的含义是"数组中每个元素都等于该值"，不是包含检查
 
 -- 数组连接
 SELECT array_cat(ARRAY[1,2], ARRAY[3,4]);  -- {1,2,3,4}
@@ -380,7 +398,9 @@ SELECT array_remove(tags, 'electronics') FROM products;
 ### 8. PostgreSQL 的 JSON 操作有哪些？
 
 **答案：**
-PostgreSQL 支持 JSON 和 JSONB 类型，JSONB 是二进制格式，性能更好。
+PostgreSQL 支持 JSON 和 JSONB 两种类型：
+- `JSON`：原样保存文本，保留空格、键顺序和重复键，每次查询都要重新解析。
+- `JSONB`：写入时解析成二进制格式，会去掉重复键、不保证键顺序；写入稍慢，但查询快，并且支持 GIN 索引。**绝大多数场景用 JSONB。**
 
 **JSON 操作符：**
 ```sql
@@ -408,8 +428,11 @@ UPDATE users SET data = jsonb_set(data, '{age}', '25');
 -- jsonb_insert()：插入值
 UPDATE users SET data = jsonb_insert(data, '{email}', '"user@example.com"');
 
--- jsonb_delete()：删除键
-UPDATE users SET data = jsonb_delete(data, 'old_field');
+-- 删除键：用 - 操作符（PG 没有 jsonb_delete 函数）
+UPDATE users SET data = data - 'old_field';
+
+-- 删除嵌套路径：#- 操作符
+UPDATE users SET data = data #- '{address,zip}';
 
 -- jsonb_pretty()：格式化
 SELECT jsonb_pretty(data) FROM users;
@@ -432,8 +455,11 @@ SELECT * FROM users WHERE data ?| ARRAY['email', 'phone'];
 
 **JSON 索引：**
 ```sql
--- GIN 索引
+-- GIN 索引（默认 jsonb_ops，支持 @>、?、?&、?|）
 CREATE INDEX idx_data ON users USING GIN (data);
+
+-- jsonb_path_ops：只支持 @>，但索引更小、更快
+CREATE INDEX idx_data_path ON users USING GIN (data jsonb_path_ops);
 
 -- 表达式索引
 CREATE INDEX idx_email ON users ((data->>'email'));
@@ -458,8 +484,9 @@ CREATE INDEX idx_name ON users(name);
 
 **2. Hash 索引**
 - 只支持等值查询
-- 不支持范围查询和排序
-- 适用于等值查询频繁的场景
+- 不支持范围查询、排序，也不能建唯一索引
+- PG 10 之前不写 WAL（崩溃后需要重建、也不能复制），PG 10 起才可放心使用
+- 实际中 B-Tree 的等值查询也很快，Hash 索引只在长字符串等值查询时有体积优势
 
 ```sql
 CREATE INDEX idx_email ON users USING HASH (email);
@@ -483,17 +510,17 @@ CREATE INDEX idx_data ON users USING GIN (data);
 ```
 
 **5. SP-GiST 索引（Space-Partitioned GiST）**
-- 支持非平衡数据结构
-- 适用于范围类型、点类型等
+- 支持空间划分类的非平衡树结构（四叉树、k-d 树、基数树）
+- 适用于点、IP 地址、文本前缀等分布不均匀的数据
 
 ```sql
 CREATE INDEX idx_range ON events USING SPGIST (time_range);
 ```
 
 **6. BRIN 索引（Block Range Index）**
-- 存储每个数据块的范围信息
-- 适用于有序数据或时间序列数据
-- 索引小，但查询可能较慢
+- 只为每一组连续数据块（默认 128 个页）记录最小 / 最大值
+- 适用于数据的物理顺序与列值高度相关的场景，例如按时间追加写入的日志、时序表
+- 索引极小（可能只有 B-Tree 的千分之一），但精度低：命中的块需要逐行复查
 
 ```sql
 CREATE INDEX idx_created ON orders USING BRIN (created_at);
@@ -576,27 +603,34 @@ PostgreSQL 支持 SQL 标准定义的四种隔离级别。
 - 会自动提升为 READ COMMITTED
 
 **2. READ COMMITTED（读已提交，默认）**
-- 只能读到已提交的数据
+- **每条语句**开始时取一个新快照
 - 避免脏读
 - 可能出现不可重复读和幻读
 
 **3. REPEATABLE READ（可重复读）**
-- 同一事务中多次读取结果一致
-- 避免脏读和不可重复读
-- 可能出现幻读（但 PostgreSQL 通过快照隔离避免）
+- **事务第一条语句**开始时取快照，整个事务都用它，本质是快照隔离（SI）
+- 避免脏读、不可重复读，**也不会出现幻读**（比 SQL 标准要求的更严格）
+- 并发更新同一行时，后提交的事务会报 `could not serialize access due to concurrent update`，应用需要重试
+- 仍可能出现**写偏斜（write skew）**：两个事务各自读到对方修改前的数据，然后分别写入不同的行
 
 **4. SERIALIZABLE（串行化）**
-- 最高隔离级别
-- 完全隔离，避免所有并发问题
-- 性能最差
+- 基于 **SSI（可串行化快照隔离）**：在快照隔离的基础上跟踪读写依赖，发现可能违反串行化时让其中一个事务失败
+- 能避免包括写偏斜在内的所有异常，不靠阻塞，而是靠失败 + 重试
+- 开销来自谓词锁跟踪和失败重试，事务越短、冲突越少，代价越小
 
 **设置隔离级别：**
 ```sql
--- 会话级别
+-- 事务级别（在事务内、第一条查询之前执行）
+BEGIN;
 SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
 
--- 事务级别
+-- 或者开启事务时直接指定
 BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+
+-- 会话级别（之后该会话的所有事务都生效）
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+-- 等价于
+SET default_transaction_isolation = 'repeatable read';
 ```
 
 ### 13. PostgreSQL 的锁有哪些类型？
@@ -607,17 +641,21 @@ BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 - **ACCESS SHARE**：SELECT 时自动获取
 - **ROW SHARE**：SELECT FOR UPDATE/SHARE
 - **ROW EXCLUSIVE**：INSERT/UPDATE/DELETE
-- **SHARE UPDATE EXCLUSIVE**：VACUUM、CREATE INDEX CONCURRENTLY
-- **SHARE**：CREATE INDEX
-- **SHARE ROW EXCLUSIVE**：CREATE TRIGGER
-- **EXCLUSIVE**：某些 ALTER TABLE
-- **ACCESS EXCLUSIVE**：DROP TABLE、TRUNCATE、VACUUM FULL
+- **SHARE UPDATE EXCLUSIVE**：VACUUM（非 FULL）、ANALYZE、CREATE INDEX CONCURRENTLY
+- **SHARE**：CREATE INDEX（非 CONCURRENTLY），会阻塞写
+- **SHARE ROW EXCLUSIVE**：CREATE TRIGGER、部分 ALTER TABLE
+- **EXCLUSIVE**：REFRESH MATERIALIZED VIEW CONCURRENTLY，只允许并发读
+- **ACCESS EXCLUSIVE**：DROP TABLE、TRUNCATE、VACUUM FULL、CLUSTER、大多数 ALTER TABLE；会阻塞包括 SELECT 在内的所有操作
 
-**2. 行级锁**
-- **FOR UPDATE**：排他锁，更新时获取
-- **FOR SHARE**：共享锁，读取时获取
-- **FOR NO KEY UPDATE**：更新非键列
-- **FOR KEY SHARE**：共享键锁
+> 线上做 DDL 的坑：ACCESS EXCLUSIVE 锁要排队等前面的长事务结束，而它排队期间又会阻塞后面所有新的查询，容易引发雪崩。建议先设置 `SET lock_timeout = '3s'` 再执行 DDL，拿不到锁就失败重试。
+
+**2. 行级锁**（普通 SELECT 不加行锁）
+- **FOR UPDATE**：最强的排他锁；DELETE、修改唯一键列的 UPDATE、`SELECT ... FOR UPDATE` 会获取
+- **FOR NO KEY UPDATE**：不修改键列的普通 UPDATE 获取；不阻塞 FOR KEY SHARE
+- **FOR SHARE**：`SELECT ... FOR SHARE` 获取，阻止其他事务修改该行
+- **FOR KEY SHARE**：外键检查时获取，只阻止删除行或修改键列
+
+> 行锁信息记录在元组头（xmax）里，而不是内存锁表中，所以 PG 不存在"行锁升级为表锁"的问题。
 
 **3. 咨询锁（Advisory Lock）**
 ```sql
@@ -632,15 +670,14 @@ SELECT pg_advisory_unlock(123);
 -- 查看当前锁
 SELECT * FROM pg_locks;
 
--- 查看阻塞的查询
-SELECT blocked_locks.pid AS blocked_pid,
-       blocking_locks.pid AS blocking_pid
-FROM pg_catalog.pg_locks blocked_locks
-JOIN pg_catalog.pg_locks blocking_locks
-  ON blocking_locks.locktype = blocked_locks.locktype
-  AND blocking_locks.database IS NOT DISTINCT FROM blocked_locks.database
-  AND blocking_locks.relation IS NOT DISTINCT FROM blocked_locks.relation
-WHERE NOT blocked_locks.granted;
+-- 查看谁在阻塞谁（PG 9.6+）
+SELECT pid,
+       pg_blocking_pids(pid) AS blocked_by,
+       state,
+       now() - query_start AS duration,
+       query
+FROM pg_stat_activity
+WHERE cardinality(pg_blocking_pids(pid)) > 0;
 ```
 
 ### 14. PostgreSQL 如何处理死锁？
@@ -648,9 +685,9 @@ WHERE NOT blocked_locks.granted;
 **答案：**
 
 **死锁检测：**
-- PostgreSQL 自动检测死锁
-- 检测到死锁时，会回滚其中一个事务
-- 返回错误：`ERROR: deadlock detected`
+- 等锁超过 `deadlock_timeout`（默认 1s）后，才会触发死锁检测（检测有开销，所以不是一等锁就查）
+- 检测到等待环后，中止其中一个事务，其余事务继续执行
+- 被中止的事务报错：`ERROR: deadlock detected`
 
 **死锁示例：**
 ```sql
@@ -695,18 +732,20 @@ MVCC（Multi-Version Concurrency Control，多版本并发控制）是 PostgreSQ
 
 **1. 系统列**
 - `xmin`：插入该行的事务 ID
-- `xmax`：删除该行的事务 ID（如果未删除则为 0）
+- `xmax`：删除或更新该行（产生新版本）的事务 ID，加行锁时也会写入；为 0 表示没有被删除、更新或锁定
 - `ctid`：行的物理位置
 
 **2. 事务快照**
-- 每个事务有独立的快照
-- 快照包含：活跃事务列表、最小事务 ID、最大事务 ID
+- RC 下每条语句取一个快照，RR / SERIALIZABLE 下整个事务共用一个快照
+- 快照包含：`xmin`（最早仍活跃的事务 ID）、`xmax`（下一个将分配的事务 ID）、`xip`（取快照时仍活跃的事务列表）
 
-**3. 可见性判断**
-- 如果 `xmin` 已提交且在快照之前：可见
-- 如果 `xmax` 已提交且在快照之前：不可见（已删除）
-- 如果 `xmin` 是当前事务：可见
-- 如果 `xmax` 是当前事务：不可见
+**3. 可见性判断（简化）**
+
+一个元组对当前快照可见，需要**同时满足**：
+- 插入它的事务（`xmin`）对快照可见：已提交，且不在快照的活跃列表里、也不晚于快照；或者就是当前事务自己插入的
+- 删除 / 更新它的事务（`xmax`）对快照不可见：`xmax` 为 0、已回滚、在快照时尚未提交，或者只是加了行锁
+
+事务是否提交从 `pg_xact`（旧称 clog）中查询，结果会以 hint bits 的形式缓存在元组头里。
 
 ### 16. PostgreSQL 的 VACUUM 是什么？
 
@@ -726,9 +765,11 @@ VACUUM 用于清理 MVCC 产生的死元组（Dead Tuples）。
 VACUUM;
 VACUUM table_name;
 ```
-- 清理死元组
-- 更新统计信息
-- 不回收空间给操作系统
+- 把死元组占用的空间标记为可复用（记录在 FSM 空闲空间映射中）
+- 更新可见性映射（VM），让 Index Only Scan 生效
+- 冻结（freeze）足够老的元组，防止事务 ID 回卷
+- 一般不把空间还给操作系统，只有表末尾整页都为空时才会截断归还
+- **不会**更新优化器统计信息，那是 ANALYZE 做的事
 
 **2. VACUUM FULL**
 ```sql
@@ -736,9 +777,9 @@ VACUUM table_name;
 VACUUM FULL;
 VACUUM FULL table_name;
 ```
-- 回收空间给操作系统
-- 重建表，需要排他锁
-- 性能影响大
+- 把整张表重写一遍，回收空间给操作系统
+- 持有 ACCESS EXCLUSIVE 锁，期间表完全不可读写，还需要额外一份表大小的磁盘空间
+- 线上一般用 `pg_repack` 代替，它只需要短暂加锁
 
 **3. VACUUM ANALYZE**
 ```sql
@@ -753,9 +794,19 @@ VACUUM ANALYZE;
 -- 查看 autovacuum 配置
 SHOW autovacuum;
 
--- 配置 autovacuum
+-- 配置 autovacuum（大表建议调小比例，避免死元组堆积太多才触发）
 ALTER TABLE users SET (autovacuum_vacuum_scale_factor = 0.1);
+
+-- 查看哪些表死元组多、上次 autovacuum 是什么时候
+SELECT relname, n_live_tup, n_dead_tup, last_autovacuum
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC
+LIMIT 10;
 ```
+
+**高频追问：**
+- **长事务为什么危害大？** VACUUM 只能清理对所有活跃事务都不可见的死元组。一个长事务（包括 `idle in transaction` 状态的连接）会让全库的死元组都清理不掉，导致表膨胀。
+- **事务 ID 回卷（wraparound）：** XID 只有 32 位，大约 21 亿个事务后就会回卷。VACUUM 会把足够老的元组标记为 frozen；如果一直没冻结，PG 会强制执行防回卷 VACUUM，最坏情况下拒绝新的写入。
 
 ---
 
@@ -765,27 +816,28 @@ ALTER TABLE users SET (autovacuum_vacuum_scale_factor = 0.1);
 
 **答案：**
 
+**逻辑层次：** 集群（Cluster，一个实例）→ 数据库（Database）→ 模式（Schema）→ 表 / 索引等对象
+
 **1. 数据库（Database）**
-- 每个数据库是独立的
-- 数据库之间不能直接访问
+- 一个实例下可以有多个数据库，彼此隔离
+- 一条 SQL 不能直接跨库查询，需要借助 `postgres_fdw` / `dblink`
 
-**2. 表空间（Tablespace）**
-- 表空间的物理位置
-- 可以跨文件系统
+**2. 模式（Schema）**
+- 数据库内的命名空间，默认是 `public`
+- 同一个连接里可以跨 schema 查询，常用来做多租户或模块隔离
 
-**3. 表（Table）**
-- 数据存储在表中
-- 表由多个数据文件组成
+**3. 表空间（Tablespace）**
+- 物理概念，对应文件系统上的一个目录，用来把某些表 / 索引放到指定磁盘上
+- 与逻辑层次正交：同一个库里的不同表可以放在不同表空间
 
 **4. 数据文件**
-- 每个表对应一个或多个数据文件
-- 文件大小限制：1GB（默认）
-- 超过限制会创建新文件
+- 每个表 / 索引对应 `$PGDATA/base/<库 OID>/<relfilenode>` 文件
+- 单个文件最大 1GB（编译期参数），超过后拆成 `.1`、`.2` 等分段文件
+- 另有 `_fsm`（空闲空间映射）和 `_vm`（可见性映射）两个附属文件
 
 **5. 页面（Page）**
-- 数据文件由页面组成
-- 每个页面 8KB
-- 页面是 I/O 的基本单位
+- 数据文件由页面组成，默认 8KB（编译期参数）
+- 页面是 I/O 和缓存的基本单位；一行数据不能跨页存储
 
 **6. 元组（Tuple）**
 - 页面中存储元组（行）
@@ -797,24 +849,24 @@ ALTER TABLE users SET (autovacuum_vacuum_scale_factor = 0.1);
 TOAST（The Oversized-Attribute Storage Technique）用于存储大对象。
 
 **问题：**
-- PostgreSQL 页面大小固定（8KB）
-- 大对象（如 TEXT、BYTEA）可能超过页面大小
-- 需要特殊处理
+- PostgreSQL 页面大小固定（8KB），一行数据不能跨页
+- 大字段（如 TEXT、BYTEA、JSONB）可能让一行超出页面大小
 
 **TOAST 机制：**
-- 大对象存储在 TOAST 表中
-- 原表中只存储指针
-- 自动压缩和存储
+- 一行超过约 **2KB**（`TOAST_TUPLE_THRESHOLD`）时触发
+- 先尝试压缩（默认 pglz，PG 14+ 可选 lz4）；压缩后还是太大，就切块存到该表对应的 TOAST 表中，原行里只留一个指针
+- 对应用完全透明；单个字段最大 1GB
+- 查询时如果不需要这些大字段就不会去读 TOAST 表，所以避免 `SELECT *` 对宽表的收益很明显
 
 **TOAST 策略：**
 - **PLAIN**：不允许压缩或行外存储
 - **EXTENDED**：允许压缩和行外存储（默认）
 - **EXTERNAL**：允许行外存储，不允许压缩
-- **MAIN**：允许压缩，但尽量行内存储
+- **MAIN**：允许压缩，行外存储只作为最后手段
 
 ```sql
--- 查看 TOAST 表
-SELECT * FROM pg_toast.pg_toast_12345;
+-- 查看某张表对应的 TOAST 表
+SELECT reltoastrelid::regclass FROM pg_class WHERE relname = 'users';
 
 -- 设置 TOAST 策略
 ALTER TABLE users ALTER COLUMN description SET STORAGE EXTENDED;
@@ -833,8 +885,12 @@ ALTER TABLE users ALTER COLUMN description SET STORAGE EXTENDED;
 -- 查看执行计划
 EXPLAIN SELECT * FROM users WHERE name = 'John';
 
--- 查看实际执行时间
+-- 查看实际执行时间（注意：ANALYZE 会真正执行语句，分析 DML 时要包在事务里回滚）
 EXPLAIN ANALYZE SELECT * FROM users WHERE name = 'John';
+
+BEGIN;
+EXPLAIN ANALYZE UPDATE users SET name = 'x' WHERE id = 1;
+ROLLBACK;
 
 -- 查看详细信息
 EXPLAIN (ANALYZE, BUFFERS, VERBOSE) SELECT * FROM users WHERE name = 'John';
@@ -857,12 +913,13 @@ CREATE INDEX idx_created ON orders(created_at DESC);
 -- 避免 SELECT *
 SELECT id, name FROM users;
 
--- 使用 LIMIT
-SELECT * FROM users LIMIT 100;
+-- 深分页用键集分页，不用大 OFFSET（OFFSET 会扫描并丢弃前面所有行）
+SELECT * FROM orders WHERE id > 100000 ORDER BY id LIMIT 20;
 
--- 使用 EXISTS 代替 IN
-SELECT * FROM users u 
-WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id);
+-- IN (子查询) 和 EXISTS 在 PG 中通常都会被优化成半连接，性能基本一样；
+-- 真正要避免的是 NOT IN：子查询结果里只要有 NULL，整个条件就返回空，而且无法优化成反连接
+SELECT * FROM users u
+WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id);
 ```
 
 **4. 统计信息更新**
@@ -890,13 +947,13 @@ ALTER TABLE users SET (autovacuum_analyze_scale_factor = 0.1);
 shared_buffers = 256MB          # 建议为内存的 25%
 
 # 工作内存
-work_mem = 4MB                   # 每个操作的内存
+work_mem = 4MB                   # 每个排序 / 哈希节点各自可用的内存，一条复杂查询可能用到好几份，不要设得太大
 
 # 维护工作内存
 maintenance_work_mem = 64MB      # VACUUM、CREATE INDEX 等
 
 # 有效缓存大小
-effective_cache_size = 1GB       # 操作系统和 PostgreSQL 的缓存
+effective_cache_size = 1GB       # 只是给优化器的估算值，并不实际分配内存；建议设为内存的 50%~75%
 ```
 
 **WAL 配置：**
@@ -941,31 +998,36 @@ PostgreSQL 支持流复制（Streaming Replication），实现主从数据同步
 - 只读从库
 
 **2. 逻辑复制（Logical Replication）**
-- 复制逻辑变更
-- 可以选择性复制表
-- 支持不同版本 PostgreSQL
+- 复制逻辑变更（基于发布 / 订阅：publication / subscription，PG 10+）
+- 可以选择性复制表，订阅端可读写
+- 支持不同大版本之间复制，常用于不停机升级
+- 不复制 DDL，表结构需要两边自己保持一致
 
 **配置主从复制：**
 
 **主库配置（postgresql.conf）：**
 ```ini
 wal_level = replica
-max_wal_senders = 3
-wal_keep_segments = 16
+max_wal_senders = 10
+wal_keep_size = 1GB        # PG 13+；老版本为 wal_keep_segments（已移除）
+# 更推荐使用复制槽（replication slot），主库会保留备库还没消费的 WAL，
+# 但备库长时间掉线会导致主库 WAL 堆积撑满磁盘，需要监控
 ```
 
 **主库配置（pg_hba.conf）：**
 ```
-host replication replica 192.168.1.100/32 md5
+host replication replica 192.168.1.100/32 scram-sha-256
 ```
 
 **从库配置：**
 ```bash
-# 基础备份
-pg_basebackup -h master_host -D /var/lib/postgresql/data -U replica -P -W
+# 基础备份；-R 会自动生成 standby.signal 并写入 primary_conninfo
+pg_basebackup -h master_host -D /var/lib/postgresql/data -U replica -P -R
 
-# 配置 recovery.conf（PostgreSQL 12+ 在 postgresql.conf）
-primary_conninfo = 'host=master_host port=5432 user=replica'
+# 手动配置时（PG 12+）：在 postgresql.conf 中设置
+#   primary_conninfo = 'host=master_host port=5432 user=replica'
+# 然后在数据目录下创建空文件 standby.signal
+# PG 11 及以前写在 recovery.conf 里，PG 12 起该文件已废弃
 ```
 
 ### 22. PostgreSQL 的流复制延迟如何处理？
@@ -973,23 +1035,26 @@ primary_conninfo = 'host=master_host port=5432 user=replica'
 **答案：**
 
 **延迟原因：**
-- 网络延迟
-- 从库性能不足
-- WAL 传输慢
+- 网络带宽或延迟
+- 从库磁盘 / CPU 跟不上（回放是单进程的）
+- 主库瞬时产生大量 WAL（批量导入、大表 DDL）
+- 从库上的长查询与回放冲突：回放会等待查询结束，最多等 `max_standby_streaming_delay`
 
 **解决方案：**
-- **同步复制**：等待从库确认（影响性能）
+- **同步复制**：`synchronous_standby_names` + `synchronous_commit`（`on` 保证不丢数据，`remote_apply` 还能保证主库提交后从库立刻能读到），代价是写延迟增加
 - **提升从库性能**：增加硬件资源
 - **优化网络**：使用内网，减少延迟
 - **监控延迟**：使用 `pg_stat_replication` 监控
 
 ```sql
--- 查看复制延迟
-SELECT client_addr, state, sync_state, 
-       pg_wal_lsn_diff(pg_current_wal_lsn(), sent_lsn) AS sent_lag,
-       pg_wal_lsn_diff(sent_lsn, write_lsn) AS write_lag,
-       pg_wal_lsn_diff(write_lsn, flush_lsn) AS flush_lag
+-- 主库上查看：各阶段字节差 + PG 10+ 自带的时间延迟
+SELECT client_addr, state, sync_state,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS replay_lag_bytes,
+       write_lag, flush_lag, replay_lag
 FROM pg_stat_replication;
+
+-- 从库上查看：距离最后一次回放的事务过了多久
+SELECT now() - pg_last_xact_replay_timestamp() AS replay_delay;
 ```
 
 ---
@@ -1008,10 +1073,12 @@ PostgreSQL 支持扩展（Extension），可以添加新功能。
 CREATE EXTENSION postgis;
 ```
 
-**2. pg_trgm（全文搜索）**
+**2. pg_trgm（三元组模糊匹配）**
 ```sql
+-- 加速 LIKE '%xxx%' / ILIKE 和相似度查询，不是分词意义上的全文搜索
 CREATE EXTENSION pg_trgm;
 CREATE INDEX idx_name_trgm ON users USING GIN (name gin_trgm_ops);
+SELECT * FROM users WHERE name ILIKE '%john%';
 ```
 
 **3. hstore（键值对）**
@@ -1020,8 +1087,12 @@ CREATE EXTENSION hstore;
 CREATE TABLE products (id SERIAL, attributes HSTORE);
 ```
 
-**4. uuid-ossp（UUID）**
+**4. UUID 生成**
 ```sql
+-- PG 13+ 内置，不需要扩展
+SELECT gen_random_uuid();
+
+-- 老版本可以用 uuid-ossp 扩展
 CREATE EXTENSION "uuid-ossp";
 SELECT uuid_generate_v4();
 ```
@@ -1031,6 +1102,10 @@ SELECT uuid_generate_v4();
 CREATE EXTENSION pgcrypto;
 SELECT crypt('password', gen_salt('bf'));
 ```
+
+**6. pg_stat_statements（SQL 统计，线上必装）**：见第 28 题
+
+**7. 其他热门扩展**：`pgvector`（向量检索）、`TimescaleDB`（时序）、`Citus`（分布式）、`postgres_fdw`（访问外部 PG）
 
 ### 24. PostgreSQL 的全文搜索是什么？
 
@@ -1046,13 +1121,13 @@ CREATE TABLE documents (
     content TEXT
 );
 
--- 添加全文搜索列
-ALTER TABLE documents ADD COLUMN search_vector tsvector;
+-- 添加全文搜索列：PG 12+ 用生成列自动维护，不需要手动 UPDATE 或写触发器
+-- 注意用 coalesce，否则任一字段为 NULL 时整个拼接结果都是 NULL
+ALTER TABLE documents ADD COLUMN search_vector tsvector
+    GENERATED ALWAYS AS (
+        to_tsvector('english', coalesce(title, '') || ' ' || coalesce(content, ''))
+    ) STORED;
 CREATE INDEX idx_search ON documents USING GIN (search_vector);
-
--- 更新搜索向量
-UPDATE documents SET search_vector = 
-    to_tsvector('english', title || ' ' || content);
 
 -- 搜索
 SELECT * FROM documents 
@@ -1120,9 +1195,14 @@ CREATE TABLE products_1 PARTITION OF products
 ```
 
 **优势：**
-- **查询性能**：分区剪枝，只查询相关分区
-- **维护方便**：可以单独维护分区
-- **并行查询**：不同分区可以并行查询
+- **查询性能**：分区剪枝，只扫描相关分区（条件里要带上分区键）
+- **维护方便**：删除历史数据直接 `DROP` / `DETACH` 分区，比 `DELETE` 快得多，也不产生死元组
+- **并行查询**：不同分区可以并行扫描
+
+**注意事项（高频追问）：**
+- 主键和唯一约束**必须包含分区键**，例如上面的 orders 只能定义 `PRIMARY KEY (id, order_date)`
+- PG 11+ 支持默认分区 `PARTITION OF orders DEFAULT`，用来兜底没有匹配分区的数据
+- 分区数量过多（上千个）会让规划时间和内存开销明显上升；新分区通常用 `pg_partman` 或定时任务提前创建
 
 ---
 
@@ -1145,9 +1225,10 @@ SELECT datname, count(*) FROM pg_stat_activity GROUP BY datname;
 ```
 
 **解决方案：**
-- **增加 max_connections**：修改 postgresql.conf
-- **使用连接池**：PgBouncer、pgpool
-- **优化应用**：减少连接持有时间
+- **使用连接池（首选）**：PgBouncer 用 transaction 模式，几千个客户端连接可以复用几十个数据库连接
+- **谨慎增加 max_connections**：需要重启；每个连接都是一个进程，连接数太多会因内存和上下文切换拖慢整体性能
+- **清理异常连接**：设置 `idle_in_transaction_session_timeout`，自动断开开启事务后长时间不动的连接；必要时用 `pg_terminate_backend(pid)` 手动断开
+- **优化应用**：缩短事务，避免在事务里做 RPC 等耗时操作
 
 ### 27. PostgreSQL 如何备份和恢复？
 
@@ -1161,24 +1242,35 @@ pg_dump -h localhost -U postgres -d mydb > backup.sql
 # 备份所有数据库
 pg_dumpall -h localhost -U postgres > all_backup.sql
 
-# 压缩备份
-pg_dump -h localhost -U postgres -d mydb | gzip > backup.sql.gz
+# 自定义格式（自带压缩，可用 pg_restore 选择性、并行恢复，推荐）
+pg_dump -h localhost -U postgres -d mydb -Fc -f backup.dump
 ```
 
-**2. pg_restore（恢复）**
+**2. 恢复**
 ```bash
-# 恢复数据库
+# 纯 SQL 格式的备份用 psql 恢复
 psql -h localhost -U postgres -d mydb < backup.sql
 
-# 或使用 pg_restore
-pg_restore -h localhost -U postgres -d mydb backup.dump
+# 自定义格式（-Fc）或目录格式（-Fd）的备份用 pg_restore，-j 指定并行度
+pg_restore -h localhost -U postgres -d mydb -j 4 backup.dump
 ```
 
-**3. 物理备份**
+**3. 物理备份 + WAL 归档（支持 PITR 时间点恢复）**
 ```bash
 # 基础备份
-pg_basebackup -h localhost -D /backup/data -U replica -P
+pg_basebackup -h localhost -D /backup/base -U replica -P -Ft -z
+
+# postgresql.conf 开启 WAL 归档
+#   archive_mode = on
+#   archive_command = 'cp %p /backup/wal/%f'
+
+# 恢复到指定时间点（PG 12+）：解压基础备份，然后配置
+#   restore_command = 'cp /backup/wal/%f %p'
+#   recovery_target_time = '2026-01-01 12:00:00'
+# 再创建 recovery.signal，启动实例
 ```
+
+**怎么选：** 逻辑备份适合小库、跨版本迁移、单表恢复；物理备份 + 归档适合大库，能恢复到任意时间点。生产环境常用 pgBackRest、Barman、WAL-G 等工具来管理。
 
 ### 28. PostgreSQL 如何监控性能？
 
@@ -1195,25 +1287,31 @@ SELECT * FROM pg_stat_user_indexes;
 -- 数据库统计
 SELECT * FROM pg_stat_database;
 
--- 查询统计
-SELECT * FROM pg_stat_statements;
+-- 当前活动会话、长事务
+SELECT pid, state, now() - xact_start AS xact_duration, query
+FROM pg_stat_activity
+WHERE state <> 'idle'
+ORDER BY xact_start;
 ```
 
 **2. pg_stat_statements（需要启用）**
 ```sql
--- 启用
+-- 1. postgresql.conf 中配置后重启：
+--    shared_preload_libraries = 'pg_stat_statements'
+-- 2. 在需要的库里创建扩展
 CREATE EXTENSION pg_stat_statements;
 
--- 查看慢查询
-SELECT query, calls, total_time, mean_time
+-- 查看总耗时最高的 SQL（PG 13+ 字段名为 *_exec_time，老版本为 total_time / mean_time）
+SELECT query, calls, total_exec_time, mean_exec_time, rows
 FROM pg_stat_statements
-ORDER BY mean_time DESC
+ORDER BY total_exec_time DESC
 LIMIT 10;
 ```
 
 **3. 监控工具**
 - **pgAdmin**：图形化管理工具
 - **Grafana + Prometheus**：监控面板
+- **postgres_exporter**：给 Prometheus 采集指标
 - **pg_top**：类似 top 的命令行工具
 
 ---
